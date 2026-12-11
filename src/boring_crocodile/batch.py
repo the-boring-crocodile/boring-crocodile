@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from boring_registry import FOREGROUND_REQUEST_SECONDS
 from boring_worker_kit.batch_contracts import BATCH_RESULT_BYTES
 
 from .batch_steps import PondBatchRequest, admit
@@ -148,7 +149,7 @@ class BatchRunner:
             steps.append((item.id, method, arguments))
         return batch, steps
 
-    async def run(self, raw: object, *, foreground_cap: float = 103.0,
+    async def run(self, raw: object, *, foreground_cap: float = FOREGROUND_REQUEST_SECONDS,
                   job_id: str | None = None,
                   on_output: Callable[[dict[str, object]], None] | None = None,
                   service_tokens: dict[str, str] | None = None) -> dict[str, object]:
@@ -156,6 +157,7 @@ class BatchRunner:
         # for a direct batch call. A background job (job_id given) passes its
         # own, much longer, job-level cap here instead -- everything else
         # about running the steps is identical.
+        started = asyncio.get_running_loop().time()
         batch, steps = self.prepare(raw, service_tokens)
         # Reserve recovery fields for every step before any owner can have effects.
         # saved_to repeats the admitted root/path; hashes and lifecycle fields are
@@ -166,7 +168,6 @@ class BatchRunner:
             for identifier, method, args in steps)
         if receipt_reserve > _RESULT_CEILING:
             raise Refused("limit", "batch result budget cannot hold every step's receipts")
-        started = asyncio.get_running_loop().time()
         budget = min(foreground_cap, batch.timeout_seconds or foreground_cap)
         if job_id is None and any(method == "exec" for _, method, _ in steps):
             # A job-aware exec step (job_id given) bypasses this foreground
@@ -219,7 +220,7 @@ class BatchRunner:
                     entry.update(status="refused", refusal=refusal.as_data())
                 except TimeoutError:
                     if asyncio.get_running_loop().time() < deadline - 0.05:
-                        # The step's own deadline (a service's 30 s), not the batch's: on_error decides.
+                        # The step's own deadline expired before the batch's: on_error decides.
                         entry.update(status="unknown", failure=Failed("timeout",
                             "the step's own deadline passed; it may have run", effects="unknown").as_data())
                     else:

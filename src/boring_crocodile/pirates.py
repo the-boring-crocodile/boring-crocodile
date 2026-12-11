@@ -53,7 +53,7 @@ FLAVOUR = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 # One frame (a JSON line) in either direction, the same value as the Pirate's
 # boring_pirates.limits.MAX_FRAME: what one side may write, the other reads.
 MAX_FRAME = 1024 * 1024
-MAX_FLAVOURS = 64
+MAX_FLAVOURS = 128
 MAX_REGISTRATIONS = 16
 REQUEST_TIMEOUT = 5.0
 # The Pirate enforces the assignment's own timeout (null: its default). The

@@ -62,8 +62,11 @@ class BatchServiceTokens(unittest.IsolatedAsyncioTestCase):
             try:
                 request = await read_frame(reader)
                 self.seen.append(request)
-                result = {"results": []} if request["operation"] == "batch" else {
-                    "capabilities": {"services": []}, "status": "loaded"}
+                if request["operation"] == "batch_operations":
+                    result = {"operations": self.file_steps}
+                else:
+                    result = {"results": []} if request["operation"] == "batch" else {
+                        "capabilities": {"services": []}, "status": "loaded"}
                 await write_frame(writer, {"ok": True, "result": result})
             finally:
                 writer.close()
@@ -99,6 +102,29 @@ class BatchServiceTokens(unittest.IsolatedAsyncioTestCase):
         result = await self.call(token, "batch", {"operations": steps})
         self.assertTrue(result.get("isError"), result)
         self.assertEqual([r for r in self.seen if r["operation"] == "batch"], [])
+
+    async def test_file_backed_batch_checks_even_the_last_service_grant(self):
+        token = await self.token_for("beta")
+        write = {"id": "write", "method": "file_write",
+                 "arguments": {"root": "work", "path": "x", "content": "x", "expected_sha256": None}}
+        service = {"id": "call", "method": "service_call",
+                   "arguments": {"service": "other", "tool": "x"}}
+        self.file_steps = [write, service]
+        request = {"operations": {"$file": {"root": "work", "path": "next.json"}}}
+        result = await self.call(token, "batch", request)
+        self.assertTrue(result.get("isError"), result)
+        self.assertEqual([row["operation"] for row in self.seen if row["operation"].startswith("batch")],
+                         ["batch_operations"])
+
+        service["arguments"]["service"] = "canvas"
+        self.seen.clear()
+        result = await self.call(token, "batch", request)
+        self.assertFalse(result.get("isError"), result)
+        batches = [row for row in self.seen if row["operation"].startswith("batch")]
+        self.assertEqual([row["operation"] for row in batches], ["batch_operations", "batch"])
+        sent = batches[-1]
+        self.assertEqual([step["id"] for step in sent["batch"]["operations"]], ["write", "call"])
+        self.assertEqual(list(sent["service_tokens"]), ["call"])
 
     async def test_clients_cannot_bring_tokens_or_put_service_steps_in_jobs(self):
         token = await self.token_for("beta")

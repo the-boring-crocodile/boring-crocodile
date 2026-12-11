@@ -1,6 +1,8 @@
 """File references in service calls and save_to, through the worker socket, against
 a real in-process MCP service (test_services.ExampleService)."""
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -19,6 +21,13 @@ from boring_crocodile.worker_client import WorkerClient
 from test_services import ExampleService
 
 
+_PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+                          "/x8AAwMCAO+jfZkAAAAASUVORK5CYII=")
+_TEXT = b"tEXtTitle\x00" + b"x" * 70_000  # valid PNG metadata above the public byte chunk limit
+PNG = _PIXEL[:-12] + (len(_TEXT)-4).to_bytes(4, "big") + _TEXT + binascii.crc32(_TEXT).to_bytes(4, "big") + _PIXEL[-12:]
+PNG_DATA = base64.b64encode(PNG).decode()
+
+
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -33,7 +42,8 @@ class FileReferenceTest(unittest.IsolatedAsyncioTestCase):
         self.work = root / "work"
         self.work.mkdir()
         (root / "notes").mkdir()
-        self.service = ExampleService()
+        self.service = ExampleService(screenshot={"mime_type": "image/png", "data": PNG_DATA,
+                                                  "bytes": len(PNG), "sha256": hashlib.sha256(PNG).hexdigest()})
         await self.service.start()
         self.addAsyncCleanup(self.service.stop)
         files = FilePolicy.parse({"roots": {
@@ -60,6 +70,18 @@ class FileReferenceTest(unittest.IsolatedAsyncioTestCase):
             if message.get("method") == "tools/call":
                 return message["params"]["arguments"]
         raise AssertionError("no tools/call")
+
+    async def test_png_saves_through_worker_call_and_batch(self):
+        target = {"root": "work", "path": "direct.png", "expected_sha256": None, "format": "png"}
+        receipt = await self.call({"inline": True}, target, tool="web_screenshot")
+        self.assertEqual(receipt["saved_to"]["sha256"], hashlib.sha256(PNG).hexdigest())
+        self.assertEqual((self.work / "direct.png").read_bytes(), PNG)
+        batch = {"operations": [{"id": "capture", "method": "service_call", "arguments": {
+            "service": "canvas", "tool": "web_screenshot", "arguments": {"inline": True},
+            "save_to": {**target, "path": "batch.png"}}}]}
+        result = await self.client.batch("test", batch, {"capture": "good"})
+        self.assertEqual(result["results"][0]["status"], "succeeded", result)
+        self.assertEqual((self.work / "batch.png").read_bytes(), PNG)
 
     async def test_a_reference_is_replaced_by_the_files_text(self):
         svg = "<svg>\n  <rect/>\n</svg>\n"

@@ -3,6 +3,21 @@
 Notable changes per release, newest first ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [SemVer](https://semver.org/); tags `vX.Y.Z`, candidates `vX.Y.Z-rc.N`).
 
+## 0.5.1
+
+Update Crocodile and Pirates together in the maintenance window described in
+the [family update guide](https://github.com/the-boring-crocodile/boring-pond/blob/main/docs/updating.md).
+
+- Use `job_wait(mode="any")` to collect the first finished job. The default waits
+  for all listed jobs. The result identifies jobs already terminal at entry.
+- Foreground tools share 103 seconds across preparation, worker dispatch and
+  reply. A timeout receipt distinguishes a call that never started from one that
+  may have run. Check its result before repeating a write.
+- A batch can read its operations from a file. Service calls and batch steps
+  can save an inline PNG to a permitted file destination.
+- A Pond can register up to 128 Pirate flavours. Bootstrap identifies the
+  selected context and its reading order.
+
 ## 0.5.0 — 2026-11-19
 
 ### Upgrading

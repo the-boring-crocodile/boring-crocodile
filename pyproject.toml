@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boring-crocodile-mcp"
-version = "0.5.0"
+version = "0.5.1"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "COPYING.md"]
 description = "Authenticated MCP access to isolated personal workspaces"
@@ -15,12 +15,12 @@ dependencies = [
     "pydantic>=2.13,<3",
     "starlette>=1.6,<2",
     "httpx2>=2.13,<2.14",
-    "boring-outcomes>=0.8.0,<0.9",
-    "boring-deploy>=0.8.0,<0.9",
-    "boring-file-core>=0.8.0,<0.9",
-    "boring-worker-kit>=0.8.0,<0.9",
-    "boring-registry>=0.8.0,<0.9",
-    "boring-service-kit>=0.8.0,<0.9",
+    "boring-outcomes>=0.8.1,<0.9",
+    "boring-deploy>=0.8.1,<0.9",
+    "boring-file-core>=0.8.1,<0.9",
+    "boring-worker-kit>=0.8.1,<0.9",
+    "boring-registry>=0.8.1,<0.9",
+    "boring-service-kit>=0.8.1,<0.9",
 ]
 
 [project.scripts]

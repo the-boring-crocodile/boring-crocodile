@@ -5,10 +5,12 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from boring_worker_kit.batch_contracts import BatchRequest, BatchStep, validation_fields
-from boring_worker_kit.inputs import ExecTimeoutSeconds, JobTimeoutSeconds, JobWaitSeconds, ReceiptLimit
-from .batch_steps import PondBatchRequest, PondBatchStep, service_steps
+from boring_worker_kit.deadlines import REPLY_MARGIN_SECONDS
+from boring_worker_kit.inputs import ExecTimeoutSeconds, JobTimeoutSeconds, JobWaitMode, JobWaitSeconds, ReceiptLimit
+from boring_registry import FOREGROUND_REQUEST_SECONDS
+from .batch_steps import BatchFileReference, PondBatchRequest, PondBatchStep, service_steps
 from .outcomes import refuse
-from .worker_client import WorkerClient
+from .worker_client import WorkerClient, foreground_deadline, request_deadline
 
 class PirateJob(BaseModel):
     """Work for one registered Pirate flavour."""
@@ -30,10 +32,15 @@ def register_task_tools(mcp: MCPServer, workers: WorkerClient,
                         visible_batch: Callable[[dict[str, object]], dict[str, object]],
                         service_token: Callable[[str], Awaitable[tuple[str, str]]] | None = None) -> None:
     @mcp.tool()
-    async def batch(operations: list[PondBatchStep], on_error: Literal["stop", "continue"] = "stop",
+    async def batch(operations: list[PondBatchStep] | BatchFileReference,
+                    on_error: Literal["stop", "continue"] = "stop",
                     timeout_seconds: Annotated[float, Field(strict=True, allow_inf_nan=False,
-                                                           ge=0.1, le=103)] | None = None) -> dict[str, object]:
+                                                           ge=0.1, le=FOREGROUND_REQUEST_SECONDS)] | None = None) -> dict[str, object]:
         """Run prepared file, exec, job and service_call steps in order; return each settled outcome.
+
+        operations can be a list or {"$file": {"root": ..., "path": ..., "sha256": ...}}.
+        The file contains a UTF-8 JSON list. sha256 is optional. The same step and size
+        limits apply. Reading the file and running the steps share one foreground deadline.
 
         Preflight checks the entire batch before effects. Jobs retain their own
         lifecycle. Earlier effects are not rolled back when a later step fails.
@@ -41,21 +48,30 @@ def register_task_tools(mcp: MCPServer, workers: WorkerClient,
         tool; with {"$file": ...} references and save_to, files carry results
         from one step to the next.
         """
-        try:
-            admitted = PondBatchRequest.model_validate({"operations": operations,
-                "on_error": on_error, "timeout_seconds": timeout_seconds})
-        except ValidationError as error:
-            raise refuse("invalid_request", "invalid batch request",
-                         fields=validation_fields(error)) from None
         environment = selected_environment()
-        tokens: dict[str, str] = {}
-        for step in service_steps(admitted):  # every grant checked before any step runs
-            if service_token is None:
-                raise refuse("forbidden", "service_call steps are not available here")
-            granted_environment, tokens[step.id] = await service_token(step.arguments.service)
-            if granted_environment != environment:
-                raise refuse("forbidden", "a service_call step must use this Pond's service grant")
-        return visible_batch(await workers.batch(environment, admitted.model_dump(), tokens or None))
+        reset = None
+        if isinstance(operations, BatchFileReference) and timeout_seconds is not None:
+            reset = foreground_deadline.set(request_deadline(timeout_seconds + REPLY_MARGIN_SECONDS))
+        try:
+            steps = (await workers.batch_operations(environment, operations.file.model_dump(exclude_none=True))
+                     if isinstance(operations, BatchFileReference) else operations)
+            try:
+                admitted = PondBatchRequest.model_validate({"operations": steps,
+                    "on_error": on_error, "timeout_seconds": timeout_seconds})
+            except ValidationError as error:
+                raise refuse("invalid_request", "invalid batch request",
+                             fields=validation_fields(error)) from None
+            tokens: dict[str, str] = {}
+            for step in service_steps(admitted):  # every grant checked before any step runs
+                if service_token is None:
+                    raise refuse("forbidden", "service_call steps are not available here")
+                granted_environment, tokens[step.id] = await service_token(step.arguments.service)
+                if granted_environment != environment:
+                    raise refuse("forbidden", "a service_call step must use this Pond's service grant")
+            return visible_batch(await workers.batch(environment, admitted.model_dump(), tokens or None))
+        finally:
+            if reset is not None:
+                foreground_deadline.reset(reset)
 
     @mcp.tool()
     async def exec(
@@ -142,15 +158,17 @@ def register_task_tools(mcp: MCPServer, workers: WorkerClient,
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                            idempotent_hint=True, open_world_hint=False))
-    async def job_wait(job_ids: list[str], wait_seconds: JobWaitSeconds = 45) -> dict[str, object]:
-        """Wait for jobs to settle; return once all are done or time is up.
+    async def job_wait(job_ids: list[str], wait_seconds: JobWaitSeconds = 45,
+                       mode: JobWaitMode = "all") -> dict[str, object]:
+        """Wait for all listed jobs, or the first terminal job with mode="any".
 
-        Returns each job's status, not its `result` (job_output returns that).
-        An unknown id is reported with its refusal. `wait_seconds`
-        0 looks once. Running out of time sets `wait_expired: true`, which is
-        not an error -- call again, never start the work again.
+        Already terminal jobs and per-ID refusals count immediately. finished holds
+        terminal job IDs in request order. settled means every ID is accounted for.
+        wait_expired means the selected condition was still pending at the deadline.
+        Zero seconds takes a snapshot. Use job_output for results. To wait for the
+        next lane, remove the finished IDs and correct or remove refused IDs.
         """
-        return await workers.job_wait(command_environment(), job_ids, wait_seconds)
+        return await workers.job_wait(command_environment(), job_ids, wait_seconds, mode)
 
     @mcp.tool()
     async def job_stop(job_id: str) -> dict[str, object]:

@@ -12,6 +12,12 @@ are MCP errors with compact JSON text and identical structuredContent.
 The code names the cause independently of status; Common owns the vocabulary.
 SDK argument validation and unexpected controller crashes keep SDK reporting.
 
+A worker transport error can establish that the current RPC had no effects.
+If an earlier part of the tool call may already have changed state (for example,
+by minting a service token), the public receipt reports `failed` and
+`effects: unknown`. Its `worker_outcome` preserves the narrower worker refusal.
+A complete worker reply determines the RPC outcome as soon as its frame arrives.
+
 ## Context: `pond_bootstrap`
 
 `pond_bootstrap(project?)` returns the Pond's welcome, its handbook documents
@@ -177,9 +183,16 @@ starting again. At most 32 unfinished jobs per Pond.
 - `job_output(job_id)`: while running, `partial: true` and the latest output
   snapshot (memory only; absence proves nothing); when finished, the stored
   result with the same fields as `exec`.
-- `job_wait(job_ids, wait_seconds?)`: 1 to 32 jobs, 0 to 60 s (default 45);
-  wakes when they settle; 0 looks once. Each unknown or malformed ID carries
-  its refusal. `wait_expired: true` is data, not an error.
+- `job_wait(job_ids, wait_seconds?, mode?)` observes 1 to 32 jobs. The default
+  waits for all. Use `mode="any"` to wake as soon as one lane finishes, including
+  a job already terminal at entry. Every response includes all statuses.
+  `finished` lists terminal IDs once in request order. An unknown or malformed
+  ID carries a refusal, counts as settled, and wakes an any-mode wait. Remove
+  finished and refused IDs before waiting on the other lanes. `settled` means
+  every ID is accounted for. `wait_expired` means the selected condition is
+  still pending. Accepts 0–103 seconds (default 45, zero reads once). The
+  103-second foreground ceiling includes admission and the return trip. Waiting
+  for less time or disconnecting leaves the jobs running.
 - `job_stop(job_id)`: usually answers `stopping`; wait for `cancelled`. A
   Pirate job without a cleanup acknowledgement ends `failed`.
 
@@ -206,6 +219,13 @@ steps: `service_describe`, nested batches, branching. A step's result does not
 flow into the next by itself; a file does: `save_to` writes a service answer,
 `{"$file": ...}` in a later service_call reads one (read a hash first, then
 send the edit, for file steps).
+
+For a list already written to the Pond, pass
+`operations: {"$file": {"root": "work", "path": "next.json", "sha256": "<optional SHA-256>"}}`.
+The file contains only the UTF-8 JSON array of operations. The worker reads
+one snapshot under the normal read policy, with the same batch size and
+step limits. The control plane checks every service grant against that
+snapshot. File preparation counts against the foreground deadline.
 
 The whole request is checked before anything runs. Steps share one budget of
 at most 103 s (an `exec` gets what is left; a `job_wait` step at most what is

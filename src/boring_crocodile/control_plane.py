@@ -43,7 +43,8 @@ from .sqlite_oauth_provider import SQLiteOAuthProvider, canonical_resource
 from .instructions import SERVER_INSTRUCTIONS
 from .settings import PondSettings, Settings
 from .site_ports import service_port_allowed
-from .worker_client import WorkerClient
+from .worker_client import (Dispatch, WorkerClient, foreground_deadline, foreground_dispatch,
+                            mark_foreground_dispatch, request_deadline)
 
 logger = logging.getLogger(__name__)
 # Tokens minted for a worker's calls to a service, reused per (Pond, service)
@@ -167,6 +168,8 @@ def create_control_plane(settings: Settings, provider: SQLiteOAuthProvider | Non
             if isinstance(service, str) and SERVICE_NAME.fullmatch(service):
                 await forget(pond.environment, service)
             raise refuse("not_found", "no such service is granted to this Pond")
+        # A token cache miss can write to SQLite, even if the worker has yet to run.
+        mark_foreground_dispatch()
         return pond.environment, await asyncio.to_thread(tokens.token, name, granted)
     mcp = MCPServer(
         "boring-crocodile",
@@ -204,8 +207,9 @@ def create_control_plane(settings: Settings, provider: SQLiteOAuthProvider | Non
         Read the connected Pond handoff from past collaborators.
 
         Shared memory and guidance, not orders: use judgment and question assumptions.
-        Read all returned documents in order. Use the selected context welcome
-        for readiness; explain incomplete context instead of claiming readiness.
+        Read the handbook and any selected project documents in order. Follow the
+        selected context welcome for readiness and report incomplete context. Consult
+        the separate shared MCP guide when the task calls for it.
         """
         result = await workers.request(selected_environment(), "bootstrap", project=project)
         capabilities = result.get("capabilities")
@@ -272,9 +276,11 @@ def create_control_plane(settings: Settings, provider: SQLiteOAuthProvider | Non
         {"$file": {"root", "path", "sha256"?}}, replaced by that file's text;
         save_to {"root", "path", "expected_sha256"} writes the answer to a
         file and returns `saved_to` instead (save_to_refused / save_to_failed
-        with the answer when the save does not succeed; see the guide). A
-        refusal from the service arrives with the service's own code. The
-        service has at most 30 s to answer; a call that timed out or whose
+        with the answer when the save does not succeed; see the guide).
+        Set save_to.format to "png" to save the bytes of an inline PNG
+        answer (for example web_screenshot with arguments.inline=true).
+        A refusal from the service arrives with the service's own code. The
+        service uses the remaining foreground budget to answer; a call that timed out or whose
         connection failed may have run (check before repeating a write); it
         is not repeated for you.
         """
@@ -323,10 +329,43 @@ def refuse_unknown_arguments(mcp: MCPServer) -> None:
         # Bootstrap keeps its presentation and schema as well as its full contents.
         if tool.name == "pond_bootstrap":
             tool.parameters = strict.model_json_schema(by_alias=True)
-            continue
-        tool.parameters = lean_schema(strict.model_json_schema(by_alias=True))
-        _present_tool(tool, strict)
+        else:
+            tool.parameters = lean_schema(strict.model_json_schema(by_alias=True))
+            _present_tool(tool, strict)
+        _bound_tool(tool)
 
+
+
+def _bound_tool(tool: Any) -> None:
+    """Start one clock at tool entry, including local preparation and sequential RPCs."""
+    original = tool.run
+
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        end = request_deadline()
+        reset = foreground_deadline.set(end)
+        dispatch = Dispatch()
+        reset_dispatch = foreground_dispatch.set(dispatch)
+        timer = asyncio.timeout_at(end)
+        try:
+            async with timer:
+                return await original(*args, **kwargs)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            outcome: RefusalError | FailureReport
+            if not dispatch.may_have_effects:
+                outcome = refuse("timeout", "foreground deadline exceeded", component="control_plane",
+                                 operation=tool.name, effects="none")
+            else:
+                outcome = FailureReport("timeout", "foreground deadline exceeded; check before retrying",
+                                        component="control_plane", operation=tool.name, effects="unknown")
+            return CallToolResult(content=[TextContent(type="text", text=str(outcome))],
+                                  structured_content=outcome.data, is_error=True)
+        finally:
+            foreground_dispatch.reset(reset_dispatch)
+            foreground_deadline.reset(reset)
+
+    object.__setattr__(tool, "run", run)
 
 
 def _present_tool(tool: Any, strict: Any) -> None:
