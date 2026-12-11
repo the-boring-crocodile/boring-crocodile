@@ -180,7 +180,7 @@ never passes the token on.
 | `not_admitted` | no time left for the call; nothing sent |
 | `limit` | more than 16 file references or 512 KiB of them |
 | `stale`, `not_found`, `forbidden`, `invalid_request` | a file reference or the save target was refused before the call (nothing sent) |
-| a failure | no answer in time (at most 30 s), or the connection dropped after sending: it may have run, and it is never re-sent |
+| a failure | no answer within the remaining foreground budget, or the connection dropped after sending: it may have run, and it is never re-sent |
 
 A service outcome requires `status: refused|failed`, a valid lowercase code
 and a string message. Details are flat and must be JSON values. A failed outcome stays
@@ -200,6 +200,12 @@ the write failed or did not finish in time and may still land). Both embeds
 are flat outcome objects. Inside a batch that step is `failed` with `code`
 (the save outcome's name) and keeps the answer in its `result`, so `on_error:
 stop` stops before a step that would rely on the file.
+Choose `save_to.format: "png"` to save a service's inline PNG record as
+binary. The record carries `mime_type: "image/png"`, `bytes`, `sha256` and
+base64 `data`, as structured content or a single JSON text item. The same
+root, size and compare-and-swap protections apply via `file_write_bytes`.
+A Pirate flavour needs that tool for PNG saves and `file_write` for
+text saves. Without a format, the existing text or JSON rules apply.
 The agent-facing rules are in the guide.
 
 ### Time
@@ -207,10 +213,12 @@ The agent-facing rules are in the guide.
 Every request from the controller to a worker carries its budget
 (`budget_seconds`); the worker caps it per operation and the controller waits
 the budget plus a 5 s reply margin, so the worker's own deadline, which says
-what may have run, is what the caller sees. A single `service_call` has 45 s:
-the service's 30 s plus reading references and saving. Inside a batch a
-service step ends 5 s before the batch does, so its save is reported by the
-step and never cut off. The controller and its workers must run the same
+what may have run, is what the caller sees. A single `service_call` and
+a batch each use the 103 s foreground request budget, including preparation
+and reply. A service exchange has up to 98 s within that budget. File
+references spend the same budget and `save_to` reserves up to 5 s for the
+local write. A compatible service uses the remaining time carried by
+the request. The controller and its workers must run the same
 release; deploy restarts them together.
 
 ## Pirates
@@ -257,7 +265,7 @@ not be a symlink.
 The result carries `ping_interval_seconds`, `accepted: true`, the Pond and
 configured Pirate name. Refusals name malformed
 input (`invalid_request`), absent admission (`forbidden`), incompatible
-versions (`unsupported`) or registry capacity (`limit`, 64 flavours).
+versions (`unsupported`) or registry capacity (`limit`, 128 flavours per Pond).
 Registering again replaces `PIRATE/FLAVOUR`.
 
 The controller's existing local authority also offers

@@ -286,7 +286,7 @@ control_plane_uid = 1000
              "timeout_seconds", (0, 0.05, 86401), (None, 0.1, 1, 1.25, 86400)),
             ("job_list", "list_jobs", {}, "limit", (0, 101, 1.5, None), (1, 20, 100)),
             ("job_wait", "job_wait", {"job_ids": ["0" * 32]},
-             "wait_seconds", (61, None), (0, 1, 45, 60)),
+             "wait_seconds", (104, None), (0, 1, 45, 60, 103)),
         )
         for tool, method, base, field, extra_invalid, valid in cases:
             for value in (True, False, "1", -1, float("nan"), float("inf"), -float("inf"), *extra_invalid):
@@ -321,7 +321,7 @@ control_plane_uid = 1000
                     elif tool == "job_list":
                         dispatch.assert_awaited_once_with("alpha", expected)
                     else:
-                        dispatch.assert_awaited_once_with("alpha", ["0" * 32], expected)
+                        dispatch.assert_awaited_once_with("alpha", ["0" * 32], expected, "all")
 
     async def test_pirate_tools_follow_authenticated_pond(self):
         alpha = (await self.tokens("alpha")).access_token

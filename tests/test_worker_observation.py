@@ -133,7 +133,7 @@ class WorkerBudgetTest(WorkerHarness):
         for absent_or_huge in (None, 10**400, "x"):
             with self.subTest(budget=absent_or_huge):
                 answer, seen = await self.ask_service("service_call", absent_or_huge)
-                self.assertEqual(seen, [30])  # the cap: never longer than the service contract
+                self.assertEqual(seen, [98])  # the cap: never longer than the service contract
 
     async def test_no_time_left_is_refused_before_the_call(self):
         save_to = {"root": "work", "path": "out.txt", "expected_sha256": None}

@@ -275,6 +275,69 @@ class JobProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.worker.jobs.store.close()
         self.temp.cleanup()
 
+    async def test_three_lanes_through_mcp_and_worker(self):
+        from mcp.server.mcpserver import MCPServer
+        from boring_crocodile.task_tools import register_task_tools
+        from boring_crocodile.control_plane import refuse_unknown_arguments
+
+        api = MCPServer("test")
+        register_task_tools(api, self.client, lambda: "pond", lambda: "pond", lambda result: result)
+        refuse_unknown_arguments(api)
+
+        async def call(tool, **args):
+            response = await api.call_tool(tool, args)
+            self.assertFalse(response.is_error, response)
+            return response.structured_content
+
+        lanes = [FakeExecutor() for _ in range(3)]
+
+        async def execute(command, *args, **kwargs):
+            return await lanes[int(command)].execute(command, *args, **kwargs)
+
+        with patch.object(self.fake, "execute", execute):
+            try:
+                ids = [(await call("job_start", command=str(i)))["job_id"] for i in range(3)]
+                await asyncio.wait_for(asyncio.gather(*(lane.started.wait() for lane in lanes)), 2)
+                waiter = asyncio.create_task(call("job_wait", job_ids=ids, wait_seconds=103, mode="any"))
+                await asyncio.sleep(.03)
+                self.assertFalse(waiter.done())
+                lanes[1].release.set()
+                result = await asyncio.wait_for(waiter, 2)
+                self.assertEqual(result["finished"], [ids[1]])
+                self.assertEqual([j["state"] for j in result["jobs"]], ["running", "completed", "running"])
+                self.assertFalse(result["settled"])
+                self.assertFalse(result["wait_expired"])
+                self.assertTrue(all("result" not in job for job in result["jobs"]))
+
+                replay = await asyncio.wait_for(call("job_wait", job_ids=[*ids, ids[1]], mode="any"), 2)
+                self.assertEqual(replay["finished"], [ids[1]])
+                mixed = await asyncio.wait_for(call("job_wait", job_ids=[ids[0], "missing"], mode="any"), 2)
+                self.assertEqual(mixed["finished"], [])
+                self.assertFalse(mixed["wait_expired"])
+                self.assertIn("refusal", mixed["jobs"][1])
+                all_jobs = await call("job_wait", job_ids=ids, wait_seconds=0)
+                self.assertTrue(all_jobs["wait_expired"])
+                batch = await call("batch", operations=[{"id": "lane", "method": "job_wait",
+                    "arguments": {"job_ids": ids, "mode": "any", "wait_seconds": 103}}])
+                self.assertEqual(batch["results"][0]["result"]["finished"], [ids[1]])
+
+                remaining = [ids[0], ids[2]]
+                short = await call("job_wait", job_ids=remaining, wait_seconds=.01, mode="any")
+                self.assertTrue(short["wait_expired"])
+                cancelled = asyncio.create_task(call("job_wait", job_ids=remaining, mode="any"))
+                await asyncio.sleep(.03)
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+                self.assertTrue(all(self.worker.jobs.status(key)["state"] == "running" for key in remaining))
+            finally:
+                for lane in lanes:
+                    lane.release.set()
+                await asyncio.gather(*list(self.worker.jobs.running.values()))
+        terminal = await call("job_wait", job_ids=list(reversed(ids)), mode="any")
+        self.assertTrue(terminal["settled"])
+        self.assertEqual(terminal["finished"], list(reversed(ids)))
+
     async def test_lost_start_response_is_found_in_job_list(self):
         # Sending the request without reading its reply simulates a lost public
         # response: the outcome is unknown until the caller checks job_list.
