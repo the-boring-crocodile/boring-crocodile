@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from boring_worker_kit.deadlines import REPLY_MARGIN_SECONDS, SERVICE_OPERATION_SECONDS
 from boring_worker_kit.framing import read_frame, write_frame
@@ -11,10 +13,39 @@ from boring_worker_kit.services import CALL_TIMEOUT_SECONDS
 from .pirates import REQUEST_TIMEOUT as PIRATE_REQUEST_SECONDS
 from .settings import EnvironmentSettings
 
-SOCKET_CLOSE_TIMEOUT = 2.0
-# Every request carries its budget (deadlines.py); the control plane waits for the
-# worker's answer that budget plus REPLY_MARGIN_SECONDS, so the worker's own
-# deadline (which says what may have run) is what the caller sees.
+# Absolute loop time shared by sequential RPCs in one public tool invocation.
+foreground_deadline: ContextVar[float | None] = ContextVar("foreground_deadline", default=None)
+OBSERVATION_ONLY = frozenset({"job_wait", "batch_operations"})
+
+
+@dataclass
+class Dispatch:
+    may_have_effects: bool = False
+
+
+foreground_dispatch: ContextVar[Dispatch | None] = ContextVar("foreground_dispatch", default=None)
+
+
+def mark_foreground_dispatch() -> None:
+    dispatch = foreground_dispatch.get()
+    if dispatch is not None:
+        dispatch.may_have_effects = True
+
+
+def request_deadline(seconds: float = FOREGROUND_REQUEST_SECONDS) -> float:
+    end = asyncio.get_running_loop().time() + min(seconds, FOREGROUND_REQUEST_SECONDS)
+    parent = foreground_deadline.get()
+    return end if parent is None else min(end, parent)
+
+
+def _without_worker_effects(code: str, operation: str, message: str) -> RefusalError | FailureReport:
+    worker = refuse(code, message, component="worker", operation=operation, effects="none")
+    foreground = foreground_dispatch.get()
+    if foreground is None or not foreground.may_have_effects:
+        return worker
+    return FailureReport(code, "earlier work in this tool call may have had effects",
+                         component="control_plane", operation=operation, effects="unknown",
+                         worker_outcome=worker.data)
 
 
 def _response_result(response: dict[str, object]) -> dict[str, object]:
@@ -44,15 +75,24 @@ class WorkerClient:
 
     async def request(self, environment: str, operation: str, *, budget: float = FOREGROUND_REQUEST_SECONDS,
                       **arguments) -> dict[str, object]:
+        end = request_deadline(budget + REPLY_MARGIN_SECONDS)
+        timer = asyncio.timeout_at(end)
+        dispatch = Dispatch()
         try:
-            return await asyncio.wait_for(
-                self._request(environment, operation, budget_seconds=budget, **arguments),
-                budget + REPLY_MARGIN_SECONDS)
-        except asyncio.TimeoutError as error:
+            async with timer:
+                return await self._request(environment, operation, end=end, dispatch=dispatch, **arguments)
+        except TimeoutError as error:
+            if not timer.expired():
+                raise
+            if not dispatch.may_have_effects:
+                detail = ("observation deadline exceeded" if operation in OBSERVATION_ONLY
+                          else "deadline exceeded before worker dispatch; nothing was sent")
+                raise _without_worker_effects("timeout", operation, detail) from error
             raise FailureReport("timeout", "worker request deadline exceeded; the operation may have run",
                                 component="worker", effects="unknown") from error
 
-    async def _request(self, environment: str, operation: str, **arguments) -> dict[str, object]:
+    async def _request(self, environment: str, operation: str, *, end: float,
+                       dispatch: Dispatch, **arguments) -> dict[str, object]:
         try:
             settings = self.environments[environment]
         except KeyError as error:
@@ -60,10 +100,18 @@ class WorkerClient:
         try:
             reader, writer = await asyncio.open_unix_connection(settings.socket_path)
         except (FileNotFoundError, ConnectionRefusedError, PermissionError) as error:
-            raise refuse("unavailable", f"the {environment} worker is not reachable "
-                         f"({type(error).__name__}); nothing was sent", component="worker", effects="none") from error
+            raise _without_worker_effects("unavailable", operation, f"the {environment} worker is not reachable "
+                                          f"({type(error).__name__}); nothing was sent") from error
         try:
-            await write_frame(writer, {"request_id": secrets.token_urlsafe(18),
+            remaining = end - asyncio.get_running_loop().time() - REPLY_MARGIN_SECONDS
+            if remaining <= 0:
+                raise _without_worker_effects("not_admitted", operation,
+                                              "no time left for worker dispatch; nothing was sent")
+            # A partial frame can reach the worker before a write timeout is observed.
+            if operation not in OBSERVATION_ONLY:
+                dispatch.may_have_effects = True
+                mark_foreground_dispatch()
+            await write_frame(writer, {"budget_seconds": remaining, "request_id": secrets.token_urlsafe(18),
                                        "operation": operation, **arguments})
             try:
                 response = await read_frame(reader)
@@ -75,12 +123,9 @@ class WorkerClient:
                                 f"({type(error).__name__}); the operation may have run",
                                 component="worker", effects="unknown") from error
         finally:
+            # One request per Unix socket. Let the transport finish closing without
+            # another cancellation point between a received frame and its caller.
             writer.close()
-            try:
-                await asyncio.wait_for(writer.wait_closed(), SOCKET_CLOSE_TIMEOUT)
-            except (ConnectionError, asyncio.TimeoutError):
-                # Closing a failed socket cannot override the operation outcome.
-                pass
         return _response_result(response)
 
     async def _pirate_request(self, environment: str, operation: str,
@@ -122,6 +167,13 @@ class WorkerClient:
         return await self._pirate_request(environment, "pirate_describe",
                                           pirate=pirate, flavour=flavour)
 
+    async def batch_operations(self, environment: str, file: dict[str, object]) -> list[dict[str, object]]:
+        result = await self.request(environment, "batch_operations", file=file)
+        operations = result.get("operations")
+        if not isinstance(operations, list):
+            raise FailureReport("bad_reply", "invalid worker batch file response", component="worker", effects="none")
+        return operations
+
     async def batch(self, environment: str, batch: dict[str, object],
                     service_tokens: dict[str, str] | None = None) -> dict[str, object]:
         extra = {"service_tokens": service_tokens} if service_tokens else {}
@@ -154,16 +206,6 @@ class WorkerClient:
         return await self.request(environment, action, job_id=job_id)
 
     async def job_wait(self, environment: str, job_ids: list[str],
-                       wait_seconds: float) -> dict[str, object]:
-        # The worker itself waits up to wait_seconds. job_wait only reads, so
-        # its own deadline (wait plus the reply margin) fires before the
-        # request's and can say that nothing was changed.
-        try:
-            return await asyncio.wait_for(
-                self.request(environment, "job_wait", budget=wait_seconds + REPLY_MARGIN_SECONDS,
-                             job_ids=job_ids, wait_seconds=wait_seconds),
-                wait_seconds + REPLY_MARGIN_SECONDS,
-            )
-        except asyncio.TimeoutError as error:
-            raise refuse("timeout", "job_wait worker deadline exceeded; nothing was changed",
-                         component="worker", operation="job_wait", effects="none") from error
+                       wait_seconds: float, mode: str = "all") -> dict[str, object]:
+        return await self.request(environment, "job_wait", budget=wait_seconds + REPLY_MARGIN_SECONDS,
+                                  job_ids=job_ids, wait_seconds=wait_seconds, mode=mode)

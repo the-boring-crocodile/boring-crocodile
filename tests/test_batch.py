@@ -1,5 +1,7 @@
 """Authenticated worker socket journeys through one ordered batch."""
 import asyncio
+import hashlib
+import json
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -48,6 +50,48 @@ class BatchSocketTest(unittest.IsolatedAsyncioTestCase):
 
     async def batch(self, *steps, **kwargs):
         return await self.client.batch("test", {"operations": list(steps), **kwargs})
+
+    async def test_batch_file_through_mcp_uses_the_same_steps(self):
+        from mcp.server.mcpserver import MCPServer
+        from boring_crocodile.control_plane import refuse_unknown_arguments
+        from boring_crocodile.task_tools import register_task_tools
+
+        api = MCPServer("test")
+        register_task_tools(api, self.client, lambda: "test", lambda: "test", lambda result: result)
+        refuse_unknown_arguments(api)
+        (self.project / "item").write_text("one")
+        operations = [step("read", "file_read", root="project", path="item")]
+        data = json.dumps(operations).encode()
+        (self.project / "next.json").write_bytes(data)
+        inline = await api.call_tool("batch", {"operations": operations})
+        reference = {"root": "project", "path": "next.json", "sha256": hashlib.sha256(data).hexdigest()}
+        from_file = await api.call_tool("batch", {"operations": {"$file": reference}})
+        self.assertFalse(inline.is_error, inline)
+        self.assertFalse(from_file.is_error, from_file)
+        self.assertEqual(from_file.structured_content["results"][0]["result"],
+                         inline.structured_content["results"][0]["result"])
+
+    async def test_invalid_batch_file_refuses_before_writing(self):
+        target = self.project / "next.json"
+        write = step("write", "file_write", root="project", path="must-not-exist", content="bad",
+                     expected_sha256=None)
+        cases = [
+            (json.dumps([write]), {"sha256": "0" * 64}, "stale"),
+            ("[oops", {}, "invalid_request"),
+            (json.dumps([write, write]), {}, "invalid_request"),
+            (json.dumps([write, {"id": "bad", "method": "no_such_operation"}]), {}, "invalid_request"),
+            (json.dumps([write] * 25), {}, "invalid_request"),
+            (" " * (769 * 1024), {}, "limit"),
+        ]
+        for data, extra, code in cases:
+            with self.subTest(code=code, extra=extra), self.assertRaises(RefusalError) as caught:
+                target.write_text(data)
+                await self.client.batch_operations("test", {"root": "project", "path": "next.json", **extra})
+            self.assertEqual(caught.exception.data["code"], code)
+        with self.assertRaises(RefusalError) as caught:
+            await self.client.batch_operations("test", {"root": "not-granted", "path": "next.json"})
+        self.assertEqual(caught.exception.data["code"], "forbidden")
+        self.assertFalse((self.project / "must-not-exist").exists())
 
     async def test_preflight_rejects_late_step_before_effect(self):
         write = step("write", "file_write", root="project", path="x", content="hello",

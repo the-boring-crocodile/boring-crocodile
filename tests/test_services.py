@@ -39,7 +39,7 @@ class ExampleService:
     Any other token is rejected with HTTP 401; "narrow" lacks the scope (403).
     """
 
-    def __init__(self):
+    def __init__(self, screenshot=None):
         self.tokens_seen = []
         self.requests = []  # (Mcp-Method, Authorization, body) per HTTP request
         outer = self
@@ -72,6 +72,12 @@ class ExampleService:
         async def slow(seconds: float = 1) -> dict:
             await asyncio.sleep(seconds)
             return {}
+
+
+        if screenshot is not None:
+            @mcp.tool(structured_output=False)
+            def web_screenshot(inline: bool) -> str:
+                return json.dumps(screenshot if inline else {"path": "C:/shot.png"})
 
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         index = next(i for i, route in enumerate(app.router.routes) if getattr(route, "path", None) == "/mcp")
@@ -225,7 +231,7 @@ class ServicesTest(unittest.IsolatedAsyncioTestCase):
         self.register()
         result = await self.services.call("canvas", "slow", {"seconds": 5.2}, "good")
         self.assertIsInstance(result, dict)
-        self.assertEqual(services.CALL_TIMEOUT_SECONDS, 30.0)
+        self.assertEqual(services.CALL_TIMEOUT_SECONDS, 98.0)
 
     async def test_no_answer_in_time_may_have_run(self):
         self.register()
@@ -321,31 +327,27 @@ class WorkerServiceTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceDeadlineTest(unittest.IsolatedAsyncioTestCase):
-    async def test_requests_carry_their_budget_and_the_caller_waits_one_margin_more(self):
-        # The worker's own deadline (which says the call may have run) must reach
-        # the caller: the control plane waits the budget plus REPLY_MARGIN_SECONDS.
+    async def test_sequential_rpcs_share_the_outer_deadline(self):
         from boring_crocodile import worker_client
-        from boring_worker_kit.deadlines import REPLY_MARGIN_SECONDS, SERVICE_OPERATION_SECONDS
-        from boring_worker_kit.services import CALL_TIMEOUT_SECONDS
-        seen = []
         client = worker_client.WorkerClient({})
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 8
+        seen = []
 
         async def fake(environment, operation, **arguments):
-            seen.append((operation, arguments.get("budget_seconds")))
+            seen.append(arguments["end"])
+            await asyncio.sleep(.01)
             return {}
-        waits = []
-        real_wait_for = asyncio.wait_for
 
-        async def recording(awaitable, timeout):
-            waits.append(timeout)
-            return await real_wait_for(awaitable, timeout)
-        with patch.object(client, "_request", fake), patch.object(worker_client.asyncio, "wait_for", recording):
-            await client.service_call("e", "canvas", "x", {}, "t")
-            await client.service_describe("e", "canvas", "t")
-            await client.request("e", "exec", command="true")
-        self.assertEqual([b for _, b in seen], [SERVICE_OPERATION_SECONDS, CALL_TIMEOUT_SECONDS, 103])
-        self.assertEqual(waits, [SERVICE_OPERATION_SECONDS + REPLY_MARGIN_SECONDS,
-                                 CALL_TIMEOUT_SECONDS + REPLY_MARGIN_SECONDS, 103 + REPLY_MARGIN_SECONDS])
+        token = worker_client.foreground_deadline.set(end)
+        try:
+            with patch.object(client, "_request", fake):
+                await client.service_call("e", "canvas", "x", {}, "t")
+                await client.service_describe("e", "canvas", "t")
+                await client.execute("e", "true")
+            self.assertEqual(seen, [end, end, end])
+        finally:
+            worker_client.foreground_deadline.reset(token)
 
 
 class FailedServiceOutcomeTest(unittest.TestCase):

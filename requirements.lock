@@ -18,31 +18,31 @@ attrs==26.1.0 \
     # via
     #   jsonschema
     #   referencing
-boring-deploy==0.8.0 \
-    --hash=sha256:1554512ba22e310310652bdbd80e83db1a1a8e517fe9c8776480cd1eba9f5f7d
+boring-deploy==0.8.1 \
+    --hash=sha256:cb91fa4ae296220d62ed2ec42b7851e844c56902b568ebc8e6cbad743cd332ab
     # via boring-crocodile-mcp (pyproject.toml)
-boring-file-core==0.8.0 \
-    --hash=sha256:2dae4cf29898c6a8db52a4891e369b379e1dbd17440c31eba6355a4814623cff
+boring-file-core==0.8.1 \
+    --hash=sha256:604d82af52a0f3dd6400ce33437ba122b2787392ed6589f2c8219ce0bcced0de
     # via
     #   boring-crocodile-mcp (pyproject.toml)
     #   boring-worker-kit
-boring-outcomes==0.8.0 \
-    --hash=sha256:edba55bc3c63f0d0b7f35ad7e5c0d0a55c57cdf92b33cc5a81795ec569c8c937
+boring-outcomes==0.8.1 \
+    --hash=sha256:11c9ee1a5ffa015ac819af98f616a5bd1d20c366f4cbeee8ec44a3bf85b7acbc
     # via
     #   boring-crocodile-mcp (pyproject.toml)
     #   boring-service-kit
     #   boring-worker-kit
-boring-registry==0.8.0 \
-    --hash=sha256:6cfe7ef6283fc0cb29caa97052bf50abbc7f949199b8b1e21377c5527795dbdf
+boring-registry==0.8.1 \
+    --hash=sha256:930a6587dba15f5b9a6f6ce2590dc34d1cfaa60c3bb42bbb6685ef26dad3b7fd
     # via
     #   boring-crocodile-mcp (pyproject.toml)
     #   boring-service-kit
     #   boring-worker-kit
-boring-service-kit==0.8.0 \
-    --hash=sha256:01921fe436f9f1a0ee3550573827c3a09935189821b6131a6b2489d1afc20fb8
+boring-service-kit==0.8.1 \
+    --hash=sha256:0c46a6ee5ae37fd6052db3d9522926d22c5a1ba977a564a4c8dede83733be2d0
     # via boring-crocodile-mcp (pyproject.toml)
-boring-worker-kit==0.8.0 \
-    --hash=sha256:e3b6e5dc2f23e9c72d774a1b738c932daf570935f7c3ec4a1d834bc09a211275
+boring-worker-kit==0.8.1 \
+    --hash=sha256:5e82d678672b9a93119a92fbfa33444fec495268be805d5e94eeb34ed9791146
     # via boring-crocodile-mcp (pyproject.toml)
 cffi==2.1.1 ; platform_python_implementation != 'PyPy' \
     --hash=sha256:046bfc24911b37851ee1b51aab8bffe713d89c68c6a057b09484ce9fd5f69b4e \

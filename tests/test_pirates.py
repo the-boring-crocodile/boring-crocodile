@@ -184,6 +184,16 @@ class PirateRegistrationTest(unittest.IsolatedAsyncioTestCase):
                          ("unavailable", "unknown"))
         writer.write.assert_called_once()
 
+    async def test_128_flavours_fit_and_existing_registrations_can_renew(self):
+        for slot in range(1, 129):
+            reply = await self.register(flavour=f"slot-{slot}")
+            self.assertTrue(reply["ok"], reply)
+        self.assertEqual(len(self.pirates.list()["pirates"]), 128)
+        overflow = await self.register(flavour="slot-129")
+        self.assertEqual(overflow["outcome"]["code"], "limit")
+        self.assertTrue((await self.register(flavour="slot-64"))["ok"])
+        self.assertEqual(len(self.pirates.list()["pirates"]), 128)
+
     async def test_bad_flavours_are_refused(self):
         for flavour in ("Default", "-x", "a" * 64, "", "a/b", 7):
             with self.subTest(flavour=flavour):

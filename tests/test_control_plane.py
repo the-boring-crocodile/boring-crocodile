@@ -7,12 +7,38 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from boring_crocodile.control_plane import create_control_plane
-from boring_worker_kit.services import CALL_TIMEOUT_SECONDS
-from boring_crocodile.settings import Settings
 from pond_config import one_pond_toml, runtime_settings
 
 
 class ControlPlaneTest(unittest.TestCase):
+    def test_public_deadline_uses_dispatch_even_when_annotations_suggest_otherwise(self):
+        from unittest.mock import patch
+        from mcp.server.mcpserver import MCPServer
+        from mcp.types import ToolAnnotations
+        from boring_crocodile import control_plane
+        from boring_crocodile.worker_client import foreground_deadline
+
+        async def run():
+            server = MCPServer("timing")
+            @server.tool()
+            async def observe() -> dict:
+                await asyncio.Event().wait()
+                return {}
+            @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+            async def write() -> dict:
+                control_plane.mark_foreground_dispatch()
+                await asyncio.Event().wait()
+                return {}
+            control_plane.refuse_unknown_arguments(server)
+            with patch.object(control_plane, "request_deadline", side_effect=lambda: asyncio.get_running_loop().time() + .03):
+                for name, status, effects in (("observe", "refused", "none"), ("write", "failed", "unknown")):
+                    result = await asyncio.wait_for(server.call_tool(name, {}), 1)
+                    self.assertTrue(result.is_error)
+                    data = result.structured_content
+                    self.assertEqual((data["code"], data["status"], data["effects"]), ("timeout", status, effects))
+                    self.assertIsNone(foreground_deadline.get())
+        asyncio.run(run())
+
     def test_registers_worker_backed_exec(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -33,7 +59,7 @@ class ControlPlaneTest(unittest.TestCase):
             )
 
             # The service call deadline is stated where the caller reads it.
-            self.assertIn(f"has at most {CALL_TIMEOUT_SECONDS:g} s",
+            self.assertIn("remaining foreground budget",
                           tools["service_call"].description)
             self.assertIn("may have run", tools["service_call"].description)
 
@@ -60,7 +86,7 @@ class ControlPlaneTest(unittest.TestCase):
             for name, arguments, field in (
                     ("job_start", {"pirate": {"pirate": "parrot", "flavour": "default",
                                               "assignment": "a", "profile": "x"}}, "profile"),
-                    ("job_wait", {"job_ids": ["0" * 32], "mode": "any"}, "mode"),
+                    ("job_wait", {"job_ids": ["0" * 32], "wait_for": "any"}, "wait_for"),
                     ("exec", {"command": "true", "environment": "pond"}, "environment"),
                     ("job_output", {"job_id": "0" * 32, "environment": "pond"}, "environment"),
                     ("pirate_list", {"environment": "pond"}, "environment"),

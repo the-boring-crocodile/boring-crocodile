@@ -51,11 +51,14 @@ loaded command limits. The connection decides the Pond: no tool takes an
   and the bounded stdout/stderr output streams). `job_stop` stops a command or
   operations job and ends it `cancelled`; a Pirate stop always ends
   `failed/cleanup_unconfirmed`.
-  `job_wait(job_ids, wait_seconds)` waits until every listed job is in a
-  terminal state, or `wait_seconds` (0..60, default 45; 0 means look once) runs
-  out, and reports each job's state, not its `result`. `wait_expired: true` is
-  not an error: call again rather than start the work again. An unknown id is
-  reported with its `refusal` and counts as settled.
+  `job_wait(job_ids, wait_seconds, mode)` accepts 0–103 seconds (default 45,
+  zero reads once). All synchronous calls share the 103-second ceiling including
+  the reply. The default mode waits for all jobs. Use `mode="any"` to refill the
+  first free lane. An already-terminal job or per-ID refusal wakes it immediately.
+  `finished` lists terminal IDs once in request order. Remove those IDs and
+  resolve any per-ID refusals before waiting again. `settled` means every ID is
+  accounted for. `wait_expired` means the selected condition is still pending.
+  The jobs continue running when the wait ends.
   For a command job, `completed` means it stopped running: exit 0, non-zero
   exit and timeout termination all end in `completed`. After `job_wait`,
   inspect `job_output.result.exit_code` and `result.timed_out`
@@ -222,9 +225,8 @@ lists a service's tools with their input schemas. `service_call(service, tool,
 arguments)` calls one tool; the service validates the arguments. A service's
 valid outcome keeps its status and code. An invalid or unstructured tool error
 is `failed/upstream_error`; a protocol error uses the same cause and keeps
-`service_code`. A service that rejects the call token (HTTP 401/403) is `forbidden`. A service gets at most
-30 s to answer, less when the request has less time left (inside a batch: what
-remains of it, minus 5 s). With no time left the call is refused `not_admitted` and
+`service_code`. A service that rejects the call token (HTTP 401/403) is `forbidden`. A service receives the time left in the 103-second foreground call. The worker
+reserves time to return the reply and to save a requested file. With no time left the call is refused `not_admitted` and
 nothing is sent. A timeout or dropped connection is a failure that may have
 run: check before repeating a write. A service that is not registered here is
 `not_found`; one that missed its last ping is `unavailable` until it answers
@@ -257,6 +259,13 @@ not succeed after the service ran, the answer comes back with one of:
 In a batch such a step is `failed` with `code` (`save_to_refused` or
 `save_to_failed`), the answer still in its `result`; `stop` ends the batch
 there, so a later step never relies on a file that was not saved.
+
+For D365 screenshots, request `web_screenshot` with `arguments: {"inline": true}`
+on a service that advertises `inline`. Set `save_to.format` to `"png"` and
+use a PNG filename in an existing writable directory. The worker checks the
+inline record's MIME type, PNG signature, byte count and SHA-256, saves the
+image bytes and returns a receipt. Open the saved file with `file_read_image`.
+Pirate flavours need `file_write_bytes` for PNG saves and use `view_image`.
 
 An answer over 1 MiB then comes back only as its size, with `service_ran`;
 inside a batch, an answer larger than the batch result has room for is

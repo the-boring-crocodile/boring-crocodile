@@ -17,11 +17,11 @@ starting again. Nothing here makes repeating a start request safe.
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import re
 from typing import TYPE_CHECKING
 
+from boring_registry import FOREGROUND_REQUEST_SECONDS
 from .task_state import TERMINAL_STATES, UNFINISHED_STATES, ReceiptStore, decode_result
 
 from boring_worker_kit.execution import EnvironmentExecutor, prepare_command
@@ -83,9 +83,10 @@ class ManagedJobs:
     def _public(self, row: tuple, include_output: bool = False) -> dict:
         job_id, state, created, updated = row[:4]
         answer = dict(job_id=job_id, state=state, created_at=created, updated_at=updated)
-        result = decode_result(row)
-        if include_output and result is not None:
-            answer["result"] = result
+        if include_output:
+            result = decode_result(row)
+            if result is not None:
+                answer["result"] = result
         return answer
 
     def _prune(self) -> None:
@@ -240,26 +241,18 @@ class ManagedJobs:
             answer["result"] = self.partial_output[row[0]]
         return answer
 
-    async def wait(self, job_ids: object, wait_seconds: float) -> dict:
-        """Wait until every job has settled, or until `wait_seconds` passed.
-
-        Reports each job's status, never its output. A job is settled in a
-        terminal state; an id that is malformed or unknown is reported with
-        its `refusal` and counts as settled. `wait_seconds` 0 looks once.
-        Running out of time is `wait_expired: true`, data rather than an
-        error: call again, never start the work again.
-        """
-        if (not isinstance(job_ids, list) or not job_ids or len(job_ids) > MAX_WAIT_JOBS):
+    async def wait(self, job_ids: object, wait_seconds: float, mode: str = "all", *,
+                   max_seconds: float | None = None) -> dict:
+        """Observe job owners without cancelling them when this waiter leaves."""
+        if not isinstance(job_ids, list) or not 1 <= len(job_ids) <= MAX_WAIT_JOBS:
             raise Refused("invalid_request", f"job_ids must list 1 to {MAX_WAIT_JOBS} job ids")
-        if (type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds)
-                or wait_seconds < 0):
-            raise Refused("invalid_request", "wait_seconds must be zero or a finite positive number")
+        if (type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= FOREGROUND_REQUEST_SECONDS):
+            raise Refused("invalid_request", f"wait_seconds must be between 0 and {FOREGROUND_REQUEST_SECONDS}")
+        if mode not in ("all", "any"):
+            raise Refused("invalid_request", "mode must be all or any")
         loop = asyncio.get_running_loop()
         started = loop.time()
-        owners = {self.running[job_id] for job_id in job_ids
-                  if isinstance(job_id, str) and job_id in self.running}
-        if owners and wait_seconds > 0:
-            await asyncio.wait(owners, timeout=wait_seconds)
+        deadline = started + (wait_seconds if max_seconds is None else min(wait_seconds, max_seconds))
 
         def check(job_id: object) -> dict:
             try:
@@ -267,10 +260,23 @@ class ManagedJobs:
             except Refused as refusal:
                 return {"job_id": job_id, "refusal": refusal.as_data()}
 
-        jobs = [check(job_id) for job_id in job_ids]
-        settled = all("refusal" in job or job["state"] in TERMINAL_STATES for job in jobs)
-        return {"jobs": jobs, "settled": settled, "wait_expired": not settled,
-                "elapsed_seconds": round(loop.time() - started, 3)}
+        def snapshot() -> dict:
+            jobs = [check(job_id) for job_id in job_ids]
+            ready = ["refusal" in job or job["state"] in TERMINAL_STATES for job in jobs]
+            finished = dict.fromkeys(job["job_id"] for job in jobs if job.get("state") in TERMINAL_STATES)
+            return {"jobs": jobs, "finished": list(finished), "settled": all(ready),
+                    "wait_expired": not (any(ready) if mode == "any" else all(ready)),
+                    "elapsed_seconds": round(loop.time() - started, 3)}
+
+        result = snapshot()
+        if result["wait_expired"] and loop.time() < deadline:
+            owners = {self.running[job_id] for job_id in job_ids
+                      if isinstance(job_id, str) and job_id in self.running}
+            if owners:
+                await asyncio.wait(owners, timeout=max(0.0, deadline - loop.time()),
+                                   return_when=asyncio.FIRST_COMPLETED if mode == "any" else asyncio.ALL_COMPLETED)
+                result = snapshot()
+        return result
 
     def stop(self, job_id: str) -> dict:
         row = self._row(job_id)

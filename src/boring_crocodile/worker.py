@@ -29,6 +29,7 @@ from boring_worker_kit.host_limits import FOREGROUND_REQUEST_SECONDS
 from boring_worker_kit.services import CALL_TIMEOUT_SECONDS
 from .pirates import REQUEST_TIMEOUT as PIRATE_REQUEST_SECONDS
 from .batch import BatchRunner, FILE_METHODS, JOB_METHODS, SERVICE_METHODS
+from .batch_steps import read_batch_operations
 from boring_worker_kit.inputs import MAX_JOB_SECONDS
 from .jobs import DEFAULT_JOB_SECONDS
 from boring_worker_kit.batch_contracts import BATCH_MAX_STEPS, BATCH_INPUT_BYTES, BATCH_RESULT_BYTES
@@ -84,6 +85,7 @@ class WorkerServer:
 
     def _capabilities(self) -> dict[str, object]:
         return {
+            "foreground_request_seconds": FOREGROUND_REQUEST_SECONDS,
             "command_execution_enabled": self.executor is not None,
             "command_limits": self._command_limits(),
             "managed_jobs_enabled": self.jobs is not None,
@@ -93,7 +95,7 @@ class WorkerServer:
             "files": self.settings.files.public(),
             "batch": {"enabled": True, "max_steps": BATCH_MAX_STEPS,
                       "max_input_bytes": BATCH_INPUT_BYTES, "max_result_bytes": BATCH_RESULT_BYTES,
-                      "max_foreground_seconds": min(103.0, self.limits.exec_timeout_seconds) if self.limits else 103.0,
+                      "max_foreground_seconds": FOREGROUND_REQUEST_SECONDS,
                       "methods": sorted(FILE_METHODS | (JOB_METHODS if self.jobs else frozenset()) |
                                         ({"exec"} if self.executor else set()) |
                                         SERVICE_METHODS | {"service_call"}),
@@ -145,7 +147,7 @@ class WorkerServer:
                 if deadline is not None:
                     remaining = deadline - asyncio.get_running_loop().time()
                     wait_seconds = max(0.0, min(wait_seconds, remaining - BATCH_STEP_MARGIN))
-                return await jobs.wait(args.get("job_ids"), wait_seconds)
+                return await jobs.wait(args.get("job_ids"), wait_seconds, args.get("mode", "all"))
             return getattr(jobs, method.removeprefix("job_"))(args.get("job_id"))
         if method == "service_call":
             # Inside a batch the step ends REPLY_MARGIN_SECONDS before the batch's own deadline,
@@ -232,6 +234,13 @@ class WorkerServer:
                     raise Refused("not_found", "unknown project", project=project)
                 result = await asyncio.to_thread(self.context.load, project)
                 result["capabilities"] = self._capabilities()
+            elif operation == "batch_operations":
+                try:
+                    async with asyncio.timeout(budget(carried, float(FOREGROUND_REQUEST_SECONDS))):
+                        operations = await read_batch_operations(self.files, request.get("file"))
+                except TimeoutError:
+                    raise Refused("timeout", "batch file read exceeded the deadline; nothing was started") from None
+                result = {"operations": operations}
             elif operation == "batch":
                 tokens = request.get("service_tokens")
                 if tokens is not None and (not isinstance(tokens, dict) or not all(
@@ -278,7 +287,8 @@ class WorkerServer:
                 jobs = self.require_jobs()
                 wait_seconds = request.get("wait_seconds")
                 execution = asyncio.create_task(jobs.wait(
-                    request.get("job_ids"), 45.0 if wait_seconds is None else wait_seconds))
+                    request.get("job_ids"), 45.0 if wait_seconds is None else wait_seconds,
+                    request.get("mode", "all"), max_seconds=budget(carried, FOREGROUND_REQUEST_SECONDS)))
                 # A wait can run up to wait_seconds; a client that hangs up
                 # mid-wait should not keep this connection's coroutine alive.
                 disconnected = asyncio.create_task(reader.read(1))

@@ -131,7 +131,7 @@ class WorkerOutcomesTest(unittest.IsolatedAsyncioTestCase):
     async def test_job_wait_response_deadline_is_refused_with_no_effects(self):
         async def never(*args, **kwargs):
             await asyncio.Event().wait()
-        with patch.object(self.client, "request", never), \
+        with patch.object(self.client, "_request", never), \
                 patch("boring_crocodile.worker_client.REPLY_MARGIN_SECONDS", 0):
             with self.assertRaises(RefusalError) as caught:
                 await self.client.job_wait("test", ["a" * 32], .01)
